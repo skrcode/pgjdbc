@@ -4,6 +4,12 @@ Notable changes since version 42.0.0, read the complete [History of Changes](htt
 The format is based on [Keep a Changelog](http://keepachangelog.com/en/1.0.0/).
 ## [Unreleased]
 
+### Added
+* feat: add `Fastpath.fastpath(int|String, FastpathArg[], byte[], int, int)` and the matching `QueryExecutor.fastpathCall` overload, which read the result of a fastpath call into a caller-supplied array rather than allocating one for every call. A result the caller has no room for fails with SQLState `22023` and leaves the connection usable [Issue #3043](https://github.com/pgjdbc/pgjdbc/issues/3043)
+
+### Changed
+* perf: `LargeObject.read(byte[], int, int)` now reads the reply from the socket straight into the caller's array, so reading a large object through `LargeObject` or a `Blob` stream no longer allocates a temporary array per round trip. The method now rejects a range outside the destination array with an `ArrayIndexOutOfBoundsException` before it sends the request, where a negative length used to return 0 and an out-of-range offset used to throw only after the data had been fetched [Issue #3043](https://github.com/pgjdbc/pgjdbc/issues/3043)
+
 ### Fixed
 * fix: `LargeObjectManager` operations now work inside an active XA transaction. Since 42.7.13 an XA branch keeps the caller's `autoCommit=true`, and the guard rejected large objects as if the connection were idle. It now checks the server transaction state (`getTransactionState()`) instead of `autoCommit`, so a genuine auto-commit connection with no open transaction is still refused [Issue #4309](https://github.com/pgjdbc/pgjdbc/issues/4309) [PR #4310](https://github.com/pgjdbc/pgjdbc/pull/4310)
 * fix: batch update counts are no longer secured as committed inside an XA transaction. `BatchResultHandler` treated per-statement progress as durable whenever `autoCommit=true`, but an XA branch keeps `autoCommit=true` while the transaction is open, so a batch that flushed mid-way and then failed could report rolled-back statements as succeeded. Progress is now secured only when no server transaction is open [Issue #4309](https://github.com/pgjdbc/pgjdbc/issues/4309) [PR #4311](https://github.com/pgjdbc/pgjdbc/pull/4311)

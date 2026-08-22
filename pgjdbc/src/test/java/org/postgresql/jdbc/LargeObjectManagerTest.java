@@ -5,6 +5,7 @@
 
 package org.postgresql.jdbc;
 
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -13,6 +14,8 @@ import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
 import org.postgresql.PGConnection;
 import org.postgresql.core.ServerVersion;
+import org.postgresql.fastpath.Fastpath;
+import org.postgresql.fastpath.FastpathArg;
 import org.postgresql.largeobject.LargeObject;
 import org.postgresql.largeobject.LargeObjectManager;
 import org.postgresql.test.TestUtil;
@@ -203,6 +206,153 @@ class LargeObjectManagerTest {
 
       assertThrows(PSQLException.class, () -> lom.open(1L, LargeObjectManager.READWRITE),
           "open() must be refused in auto-commit mode with no open transaction");
+    }
+  }
+
+  /**
+   * Verifies that {@link LargeObject#read(byte[], int, int)} stores the data at the requested
+   * offset, does not touch the rest of the buffer, and reports short reads correctly.
+   * See https://github.com/pgjdbc/pgjdbc/issues/3043
+   */
+  @Test
+  void readIntoUserBuffer() throws Exception {
+    try (PgConnection con = (PgConnection) TestUtil.openDB()) {
+      con.setAutoCommit(false);
+      LargeObjectManager lom = con.getLargeObjectAPI();
+      long loId = lom.createLO();
+      try {
+        byte[] data = new byte[1000];
+        new Random(42).nextBytes(data);
+        try (LargeObject lo = lom.open(loId, LargeObjectManager.WRITE)) {
+          lo.write(data);
+        }
+        try (LargeObject lo = lom.open(loId, LargeObjectManager.READ)) {
+          // Read into the middle of a larger buffer; the padding must stay untouched
+          byte[] buf = new byte[data.length + 20];
+          Arrays.fill(buf, (byte) 0x5A);
+          assertEquals(data.length, lo.read(buf, 10, data.length),
+              "read(buf, 10, len) should read the full large object");
+          assertEquals(0, lo.read(buf, 0, buf.length),
+              "read(...) at the end of the large object should return 0");
+          for (int i = 0; i < 10; i++) {
+            assertEquals((byte) 0x5A, buf[i], "buf[" + i + "] before the offset must stay untouched");
+            assertEquals((byte) 0x5A, buf[buf.length - 1 - i],
+                "buf[" + (buf.length - 1 - i) + "] after the data must stay untouched");
+          }
+          assertEquals(Arrays.toString(data),
+              Arrays.toString(Arrays.copyOfRange(buf, 10, 10 + data.length)),
+              "data read into the middle of the buffer should match the data written");
+        }
+        try (LargeObject lo = lom.open(loId, LargeObjectManager.READ)) {
+          // Request more bytes than the large object has: a short read is expected
+          byte[] buf = new byte[data.length * 2];
+          assertEquals(data.length, lo.read(buf, 0, buf.length),
+              "read(...) with len larger than the large object should return the actual size");
+          assertEquals(Arrays.toString(data),
+              Arrays.toString(Arrays.copyOfRange(buf, 0, data.length)),
+              "short read should still return the large object contents");
+        }
+        try (LargeObject lo = lom.open(loId, LargeObjectManager.READ)) {
+          byte[] buf = new byte[10];
+          assertThrows(ArrayIndexOutOfBoundsException.class, () -> lo.read(buf, 5, 10),
+              "read(...) with off + len > buf.length should throw before hitting the database");
+          assertThrows(ArrayIndexOutOfBoundsException.class, () -> lo.read(buf, 0, -1),
+              "read(...) with negative len should throw instead of silently returning 0");
+        }
+      } finally {
+        lom.delete(loId);
+        con.commit();
+      }
+    }
+  }
+
+  /**
+   * Verifies the contract of {@link Fastpath#fastpath(String, FastpathArg[], byte[], int, int)}
+   * when the function result is larger than the caller-provided buffer: nothing is stored into
+   * the buffer, an exception is raised, and the connection stays usable because the oversized
+   * response is consumed from the protocol stream.
+   */
+  @Test
+  void fastpathResultLargerThanUserBufferThrowsAndKeepsConnectionUsable() throws Exception {
+    try (PgConnection con = (PgConnection) TestUtil.openDB()) {
+      con.setAutoCommit(false);
+      LargeObjectManager lom = con.getLargeObjectAPI();
+      long loId = lom.createLO();
+      try {
+        byte[] data = new byte[100];
+        new Random(7).nextBytes(data);
+        try (LargeObject lo = lom.open(loId, LargeObjectManager.WRITE)) {
+          lo.write(data);
+        }
+        // getLargeObjectAPI() has already registered lo_open/loread OIDs in the shared Fastpath
+        Fastpath fp = con.getFastpathAPI();
+        int fd = fp.getInteger("lo_open",
+            new FastpathArg[]{new FastpathArg((int) loId), new FastpathArg(LargeObjectManager.READ)});
+        byte[] small = new byte[10];
+        PSQLException e = assertThrows(PSQLException.class,
+            () -> fp.fastpath("loread",
+                new FastpathArg[]{new FastpathArg(fd), new FastpathArg(data.length)},
+                small, 0, small.length),
+            "a result larger than the destination buffer must raise an exception");
+        assertEquals(PSQLState.INVALID_PARAMETER_VALUE.getState(), e.getSQLState(),
+            "the caller sized the buffer, so this is not an internal error");
+        assertArrayEquals(new byte[10], small,
+            "the destination buffer must stay untouched when the result does not fit");
+        // The oversized response was drained, so the connection must remain usable
+        try (LargeObject lo = lom.open(loId, LargeObjectManager.READ)) {
+          byte[] buf = new byte[data.length];
+          assertEquals(data.length, lo.read(buf, 0, buf.length),
+              "the connection must stay usable after the oversized fastpath response");
+          assertArrayEquals(data, buf, "data must still be readable in full");
+        }
+      } finally {
+        lom.delete(loId);
+        con.commit();
+      }
+    }
+  }
+
+  /**
+   * Verifies that {@link Fastpath#fastpath(String, FastpathArg[], byte[], int, int)} rejects a
+   * range outside the caller-provided buffer before it sends the request.
+   *
+   * <p>The check cannot be left to the array store: the response is read into the buffer one
+   * socket read at a time, so an overrun would surface halfway through a message and park the
+   * connection there. The call after the rejected one is what proves it did not.</p>
+   */
+  @Test
+  void fastpathRejectsRangeOutsideUserBuffer() throws Exception {
+    try (PgConnection con = (PgConnection) TestUtil.openDB()) {
+      con.setAutoCommit(false);
+      LargeObjectManager lom = con.getLargeObjectAPI();
+      long loId = lom.createLO();
+      try {
+        byte[] data = new byte[100];
+        new Random(11).nextBytes(data);
+        try (LargeObject lo = lom.open(loId, LargeObjectManager.WRITE)) {
+          lo.write(data);
+        }
+        Fastpath fp = con.getFastpathAPI();
+        int fd = fp.getInteger("lo_open",
+            new FastpathArg[]{new FastpathArg((int) loId), new FastpathArg(LargeObjectManager.READ)});
+        FastpathArg[] readArgs = {new FastpathArg(fd), new FastpathArg(data.length)};
+        byte[] small = new byte[10];
+
+        assertThrows(ArrayIndexOutOfBoundsException.class,
+            () -> fp.fastpath("loread", readArgs, small, 5, data.length),
+            "off + len beyond the buffer must be rejected before the request is sent");
+        assertThrows(ArrayIndexOutOfBoundsException.class,
+            () -> fp.fastpath("loread", readArgs, small, -1, 4),
+            "a negative offset must be rejected");
+        assertArrayEquals(new byte[10], small, "a rejected call must not write to the buffer");
+
+        // No request went out, so the descriptor is still at the start of the object
+        assertEquals(data.length, fp.fastpath("loread", readArgs, new byte[data.length], 0,
+            data.length), "the connection and the descriptor must be unaffected");
+      } finally {
+        lom.delete(loId);
+        con.commit();
+      }
     }
   }
 

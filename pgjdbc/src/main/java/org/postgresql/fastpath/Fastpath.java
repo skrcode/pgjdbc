@@ -106,16 +106,51 @@ public class Fastpath {
    * @throws SQLException if a database-access error occurs.
    */
   public byte @Nullable [] fastpath(int fnId, FastpathArg[] args) throws SQLException {
-    // Turn fastpath array into a parameter list.
+    ParameterList params = createParameters(args);
+
+    // Run it.
+    @SuppressWarnings("deprecation")
+    byte[] result = executor.fastpathCall(fnId, params, connection.getAutoCommit());
+    return result;
+  }
+
+  /**
+   * Turns a fastpath array into a parameter list.
+   *
+   * @param args FastpathArguments to pass to fastpath
+   * @return the parameter list to pass to the query executor
+   * @throws SQLException if an argument cannot be bound
+   */
+  private ParameterList createParameters(FastpathArg[] args) throws SQLException {
     @SuppressWarnings("deprecation")
     ParameterList params = executor.createFastpathParameters(args.length);
     for (int i = 0; i < args.length; i++) {
       args[i].populateParameter(params, i + 1);
     }
+    return params;
+  }
+
+  /**
+   * Send a function call to the PostgreSQL backend, storing the binary result into a
+   * caller-provided buffer so no intermediate array has to be allocated.
+   *
+   * @param fnId Function id
+   * @param args FastpathArguments to pass to fastpath
+   * @param dst the buffer to store the result into
+   * @param off the offset within {@code dst} to store the result at
+   * @param len the maximum number of bytes to store into {@code dst}
+   * @return the number of bytes stored into {@code dst}, or {@code -1} if the call returned no
+   *         data
+   * @throws SQLException if a database-access error occurs, or the result is larger than
+   *         {@code len} bytes
+   */
+  public int fastpath(int fnId, FastpathArg[] args, byte[] dst, int off, int len)
+      throws SQLException {
+    ParameterList params = createParameters(args);
 
     // Run it.
     @SuppressWarnings("deprecation")
-    byte[] result = executor.fastpathCall(fnId, params, connection.getAutoCommit());
+    int result = executor.fastpathCall(fnId, params, connection.getAutoCommit(), dst, off, len);
     return result;
   }
 
@@ -159,6 +194,27 @@ public class Fastpath {
   public byte @Nullable [] fastpath(String name, FastpathArg[] args) throws SQLException {
     connection.getLogger().log(Level.FINEST, "Fastpath: calling {0}", name);
     return fastpath(getID(name), args);
+  }
+
+  /**
+   * Send a function call to the PostgreSQL backend by name, storing the binary result into a
+   * caller-provided buffer so no intermediate array has to be allocated.
+   *
+   * @param name Function name
+   * @param args FastpathArguments to pass to fastpath
+   * @param dst the buffer to store the result into
+   * @param off the offset within {@code dst} to store the result at
+   * @param len the maximum number of bytes to store into {@code dst}
+   * @return the number of bytes stored into {@code dst}, or {@code -1} if the call returned no
+   *         data
+   * @throws SQLException if name is unknown, if a database-access error occurs, or the result is
+   *         larger than {@code len} bytes
+   * @see #fastpath(String, FastpathArg[])
+   */
+  public int fastpath(String name, FastpathArg[] args, byte[] dst, int off, int len)
+      throws SQLException {
+    connection.getLogger().log(Level.FINEST, "Fastpath: calling {0}", name);
+    return fastpath(getID(name), args, dst, off, len);
   }
 
   /**
