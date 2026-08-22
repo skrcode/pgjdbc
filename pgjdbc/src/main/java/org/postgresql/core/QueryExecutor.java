@@ -13,7 +13,10 @@ import org.postgresql.jdbc.AutoSave;
 import org.postgresql.jdbc.BatchResultHandler;
 import org.postgresql.jdbc.EscapeSyntaxCallMode;
 import org.postgresql.jdbc.PreferQueryMode;
+import org.postgresql.util.GT;
 import org.postgresql.util.HostSpec;
+import org.postgresql.util.PSQLException;
+import org.postgresql.util.PSQLState;
 
 import org.checkerframework.checker.nullness.qual.Nullable;
 
@@ -327,6 +330,83 @@ public interface QueryExecutor extends TypeTransferModeRegistry {
   @Deprecated
   byte @Nullable [] fastpathCall(int fnid, ParameterList params, boolean suppressBegin)
       throws SQLException;
+
+  /**
+   * Invoke a backend function via the fastpath interface, storing the binary result into a
+   * caller-provided buffer so no intermediate array has to be allocated.
+   *
+   * <p>The default implementation delegates to
+   * {@link #fastpathCall(int, ParameterList, boolean)} and copies the result; implementations are
+   * expected to override it and receive the response directly into {@code dst}.</p>
+   *
+   * @param fnid the OID of the backend function to invoke
+   * @param params a ParameterList returned from {@link #createFastpathParameters} containing the
+   *        parameters to pass to the backend function
+   * @param suppressBegin if begin should be suppressed
+   * @param dst the buffer to store the binary-format result into
+   * @param off the offset within {@code dst} to store the result at
+   * @param len the maximum number of bytes to store into {@code dst}
+   * @return the number of bytes stored into {@code dst}, or {@code -1} if a void result was
+   *         returned
+   * @throws SQLException if an error occurs while executing the fastpath call, or if the result
+   *         is larger than {@code len} bytes (the response is consumed either way, so the
+   *         connection stays usable)
+   * @throws ArrayIndexOutOfBoundsException if {@code off} or {@code len} is negative, or if
+   *         {@code off + len} exceeds {@code dst.length}. The request is not sent in that case
+   * @deprecated This API is somewhat obsolete, as one may achieve similar performance
+   *         and greater functionality by setting up a prepared statement to define
+   *         the function call. Then, executing the statement with binary transmission of parameters
+   *         and results substitutes for a fast-path function call.
+   */
+  @Deprecated
+  default int fastpathCall(int fnid, ParameterList params, boolean suppressBegin,
+      byte[] dst, int off, int len) throws SQLException {
+    checkFastpathResultRange(dst, off, len);
+    byte[] result = fastpathCall(fnid, params, suppressBegin);
+    if (result == null) {
+      return -1;
+    }
+    if (result.length > len) {
+      throw fastpathResultTooLong(result.length, len);
+    }
+    System.arraycopy(result, 0, dst, off, result.length);
+    return result.length;
+  }
+
+  /**
+   * Checks that a fastpath result of up to {@code len} bytes fits in {@code dst} at {@code off}.
+   *
+   * <p>An implementation of {@link #fastpathCall(int, ParameterList, boolean, byte[], int, int)}
+   * must call this before it sends the request. A response that overruns the buffer would
+   * otherwise be discovered halfway through reading it, which leaves the connection parked in the
+   * middle of a message.</p>
+   *
+   * @param dst the buffer the result is stored into
+   * @param off the offset within {@code dst} the result starts at
+   * @param len the maximum number of bytes to store into {@code dst}
+   * @throws ArrayIndexOutOfBoundsException if {@code off} or {@code len} is negative, or if
+   *         {@code off + len} exceeds {@code dst.length}
+   */
+  static void checkFastpathResultRange(byte[] dst, int off, int len) {
+    if (off < 0 || len < 0 || off > dst.length - len) {
+      throw new ArrayIndexOutOfBoundsException(
+          GT.tr("Range [{0}, {0} + {1}) out of bounds for length {2}", off, len, dst.length));
+    }
+  }
+
+  /**
+   * Builds the failure for a fastpath result the caller has no room for.
+   *
+   * @param resultLength the number of bytes the function returned
+   * @param len the maximum number of bytes the caller can store
+   * @return the failure to report to the caller
+   */
+  static PSQLException fastpathResultTooLong(int resultLength, int len) {
+    return new PSQLException(
+        GT.tr("Fastpath call returned {0} bytes, but at most {1} bytes were expected.",
+            resultLength, len),
+        PSQLState.INVALID_PARAMETER_VALUE);
+  }
 
   /**
    * Issues a COPY FROM STDIN / COPY TO STDOUT statement and returns handler for associated

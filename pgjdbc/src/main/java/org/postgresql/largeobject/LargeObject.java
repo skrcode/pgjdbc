@@ -236,16 +236,19 @@ public class LargeObject
    * @param len number of bytes to read
    * @return the number of bytes actually read
    * @throws SQLException if a database-access error occurs.
+   * @throws ArrayIndexOutOfBoundsException if {@code off} or {@code len} is negative, or if
+   *         {@code off + len} exceeds {@code buf.length}. The request is not sent in that case
    */
   public int read(byte[] buf, int off, int len) throws SQLException {
     checkClosed();
-    byte[] b = read(len);
-    if (b.length == 0) {
-      return 0;
-    }
-    len = Math.min(len, b.length);
-    System.arraycopy(b, 0, buf, off, len);
-    return len;
+    FastpathArg[] args = new FastpathArg[2];
+    args[0] = new FastpathArg(fd);
+    args[1] = new FastpathArg(len);
+    // The response is received directly into the caller's buffer, avoiding the extra
+    // allocation and copy a read(len) call would incur.
+    // See https://github.com/pgjdbc/pgjdbc/issues/3043
+    int received = fp.fastpath("loread", args, buf, off, len);
+    return Math.max(received, 0);
   }
 
   /**

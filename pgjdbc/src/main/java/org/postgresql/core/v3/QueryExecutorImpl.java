@@ -781,6 +781,23 @@ public class QueryExecutorImpl extends QueryExecutorBase {
   public byte @Nullable [] fastpathCall(int fnid, ParameterList parameters,
       boolean suppressBegin)
       throws SQLException {
+    FastpathResult result = new FastpathResult(null, 0, 0);
+    fastpathCall(fnid, parameters, suppressBegin, result);
+    return result.value;
+  }
+
+  @Override
+  @SuppressWarnings("deprecation")
+  public int fastpathCall(int fnid, ParameterList parameters, boolean suppressBegin,
+      byte[] dst, int off, int len) throws SQLException {
+    QueryExecutor.checkFastpathResultRange(dst, off, len);
+    FastpathResult result = new FastpathResult(dst, off, len);
+    fastpathCall(fnid, parameters, suppressBegin, result);
+    return result.length;
+  }
+
+  private void fastpathCall(int fnid, ParameterList parameters, boolean suppressBegin,
+      FastpathResult result) throws SQLException {
     try (ResourceLock ignore = lock.obtain()) {
       waitOnLock();
       if (!suppressBegin) {
@@ -794,7 +811,7 @@ public class QueryExecutorImpl extends QueryExecutorBase {
           processResults(new DiscardResultHandler(), 0);
         }
         sendFastpathCall(fnid, (SimpleParameterList) parameters);
-        return receiveFastpathResult();
+        receiveFastpathResult(result);
       } catch (IOException ioe) {
         abort();
         throw new PSQLException(GT.tr("An I/O error occurred while sending to the backend."),
@@ -1001,10 +1018,74 @@ public class QueryExecutorImpl extends QueryExecutorBase {
     }
   }
 
-  private byte @Nullable [] receiveFastpathResult() throws IOException, SQLException {
+  /**
+   * Where the value of a fastpath call goes, and what the backend sent.
+   *
+   * <p>A caller that knows an upper bound on the result size supplies {@link #dst}, so the value
+   * is read from the socket straight into it. A caller that does not gets {@link #value} allocated
+   * to the size the backend sent.</p>
+   */
+  private static final class FastpathResult {
+    /**
+     * The buffer to store the value into, or {@code null} to allocate one for the value.
+     */
+    final byte @Nullable [] dst;
+
+    /**
+     * The offset within {@link #dst} to store the first value byte at.
+     */
+    final int off;
+
+    /**
+     * Number of bytes {@link #dst} accepts. Ignored when {@link #dst} is {@code null}.
+     */
+    final int maxLen;
+
+    /**
+     * The array the value was read into, {@code null} unless the caller let us allocate one.
+     */
+    byte @Nullable [] value;
+
+    /**
+     * Number of value bytes the backend sent, or {@code -1} for a void result.
+     */
+    int length = -1;
+
+    FastpathResult(byte @Nullable [] dst, int off, int maxLen) {
+      this.dst = dst;
+      this.off = off;
+      this.maxLen = maxLen;
+    }
+
+    /**
+     * Reads the value of a {@code FunctionCallResponse} message off the given stream.
+     *
+     * <p>A value that does not fit is consumed as well, so the caller can go on reading the
+     * response and leave the connection usable.</p>
+     *
+     * @param stream the stream positioned at the first value byte
+     * @param valueLen the number of value bytes the message declares
+     * @return the failure to report to the caller, or {@code null} if the value was stored
+     * @throws IOException if reading from the stream fails
+     */
+    @Nullable SQLException receive(PGStream stream, int valueLen) throws IOException {
+      byte[] dst = this.dst;
+      if (dst == null) {
+        value = stream.receive(valueLen);
+      } else if (valueLen <= maxLen) {
+        stream.receive(dst, off, valueLen);
+      } else {
+        stream.skip(valueLen);
+        return QueryExecutor.fastpathResultTooLong(valueLen, maxLen);
+      }
+      length = valueLen;
+      return null;
+    }
+  }
+
+  private void receiveFastpathResult(FastpathResult result) throws IOException, SQLException {
     boolean endQuery = false;
     SQLException error = null;
-    byte[] returnValue = null;
 
     while (!endQuery) {
       int c = pgStream.receiveChar();
@@ -1041,10 +1122,24 @@ public class QueryExecutorImpl extends QueryExecutorBase {
 
           LOGGER.log(Level.FINEST, " <=BE FunctionCallResponse({0} bytes)", valueLen);
 
+          if (valueLen < -1) {
+            // The length sizes an allocation and bounds a read, so a negative value other than
+            // the null marker cannot be recovered from
+            throw new PSQLException(
+                GT.tr("The backend sent a function call result of {0} bytes, "
+                    + "which is not a valid length.", valueLen),
+                PSQLState.PROTOCOL_VIOLATION);
+          }
+
           if (valueLen != -1) {
-            byte[] buf = new byte[valueLen];
-            pgStream.receive(buf, 0, valueLen);
-            returnValue = buf;
+            SQLException valueError = result.receive(pgStream, valueLen);
+            if (valueError != null) {
+              if (error == null) {
+                error = valueError;
+              } else {
+                error.setNextException(valueError);
+              }
+            }
           }
 
           break;
@@ -1073,8 +1168,6 @@ public class QueryExecutorImpl extends QueryExecutorBase {
     if (error != null) {
       throw error;
     }
-
-    return returnValue;
   }
 
   //
