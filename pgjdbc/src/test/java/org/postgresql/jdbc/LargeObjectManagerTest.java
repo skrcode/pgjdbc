@@ -5,6 +5,7 @@
 
 package org.postgresql.jdbc;
 
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -13,6 +14,8 @@ import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
 import org.postgresql.PGConnection;
 import org.postgresql.core.ServerVersion;
+import org.postgresql.fastpath.Fastpath;
+import org.postgresql.fastpath.FastpathArg;
 import org.postgresql.largeobject.LargeObject;
 import org.postgresql.largeobject.LargeObjectManager;
 import org.postgresql.test.TestUtil;
@@ -203,6 +206,242 @@ class LargeObjectManagerTest {
 
       assertThrows(PSQLException.class, () -> lom.open(1L, LargeObjectManager.READWRITE),
           "open() must be refused in auto-commit mode with no open transaction");
+    }
+  }
+
+  /**
+   * Verifies that {@link LargeObject#read(byte[], int, int)} stores the data at the requested
+   * offset, does not touch the rest of the buffer, and reports short reads correctly.
+   * See https://github.com/pgjdbc/pgjdbc/issues/3043
+   */
+  @Test
+  void readIntoUserBuffer() throws Exception {
+    try (PgConnection con = (PgConnection) TestUtil.openDB()) {
+      con.setAutoCommit(false);
+      LargeObjectManager lom = con.getLargeObjectAPI();
+      long loId = lom.createLO();
+      try {
+        byte[] data = new byte[1000];
+        new Random(42).nextBytes(data);
+        try (LargeObject lo = lom.open(loId, LargeObjectManager.WRITE)) {
+          lo.write(data);
+        }
+        try (LargeObject lo = lom.open(loId, LargeObjectManager.READ)) {
+          // Read into the middle of a larger buffer; the padding must stay untouched
+          byte[] buf = new byte[data.length + 20];
+          Arrays.fill(buf, (byte) 0x5A);
+          assertEquals(data.length, lo.read(buf, 10, data.length),
+              "read(buf, 10, len) should read the full large object");
+          assertEquals(0, lo.read(buf, 0, buf.length),
+              "read(...) at the end of the large object should return 0");
+          for (int i = 0; i < 10; i++) {
+            assertEquals((byte) 0x5A, buf[i], "buf[" + i + "] before the offset must stay untouched");
+            assertEquals((byte) 0x5A, buf[buf.length - 1 - i],
+                "buf[" + (buf.length - 1 - i) + "] after the data must stay untouched");
+          }
+          assertEquals(Arrays.toString(data),
+              Arrays.toString(Arrays.copyOfRange(buf, 10, 10 + data.length)),
+              "data read into the middle of the buffer should match the data written");
+        }
+        try (LargeObject lo = lom.open(loId, LargeObjectManager.READ)) {
+          // Request more bytes than the large object has: a short read is expected
+          byte[] buf = new byte[data.length * 2];
+          assertEquals(data.length, lo.read(buf, 0, buf.length),
+              "read(...) with len larger than the large object should return the actual size");
+          assertEquals(Arrays.toString(data),
+              Arrays.toString(Arrays.copyOfRange(buf, 0, data.length)),
+              "short read should still return the large object contents");
+        }
+        try (LargeObject lo = lom.open(loId, LargeObjectManager.READ)) {
+          byte[] buf = new byte[10];
+          // A length past the end of the array is allowed: it means "read whatever is left".
+          // The object still holds more than the array does, so this one cannot be stored
+          assertThrows(ArrayIndexOutOfBoundsException.class, () -> lo.read(buf, 5, 10),
+              "a result larger than the room left must be reported, not stored");
+          assertThrows(ArrayIndexOutOfBoundsException.class, () -> lo.read(buf, 0, -1),
+              "read(...) with negative len should throw instead of silently returning 0");
+        }
+      } finally {
+        lom.delete(loId);
+        con.commit();
+      }
+    }
+  }
+
+  /**
+   * Verifies the contract of {@link Fastpath#fastpath(String, FastpathArg[], byte[], int, int)}
+   * when the function result is larger than the caller-provided buffer: nothing is stored into
+   * the buffer, an exception is raised, and the connection stays usable because the oversized
+   * response is consumed from the protocol stream.
+   */
+  @Test
+  void fastpathResultLargerThanUserBufferThrowsAndKeepsConnectionUsable() throws Exception {
+    try (PgConnection con = (PgConnection) TestUtil.openDB()) {
+      con.setAutoCommit(false);
+      LargeObjectManager lom = con.getLargeObjectAPI();
+      long loId = lom.createLO();
+      try {
+        byte[] data = new byte[100];
+        new Random(7).nextBytes(data);
+        try (LargeObject lo = lom.open(loId, LargeObjectManager.WRITE)) {
+          lo.write(data);
+        }
+        // getLargeObjectAPI() has already registered lo_open/loread OIDs in the shared Fastpath
+        Fastpath fp = con.getFastpathAPI();
+        int fd = fp.getInteger("lo_open",
+            new FastpathArg[]{new FastpathArg((int) loId), new FastpathArg(LargeObjectManager.READ)});
+        byte[] small = new byte[10];
+        PSQLException e = assertThrows(PSQLException.class,
+            () -> fp.fastpath("loread",
+                new FastpathArg[]{new FastpathArg(fd), new FastpathArg(data.length)},
+                small, 0, small.length),
+            "a result larger than the destination buffer must raise an exception");
+        assertEquals(PSQLState.INVALID_PARAMETER_VALUE.getState(), e.getSQLState(),
+            "the caller sized the buffer, so this is not an internal error");
+        assertArrayEquals(new byte[10], small,
+            "the destination buffer must stay untouched when the result does not fit");
+        // The oversized response was drained, so the connection must remain usable
+        try (LargeObject lo = lom.open(loId, LargeObjectManager.READ)) {
+          byte[] buf = new byte[data.length];
+          assertEquals(data.length, lo.read(buf, 0, buf.length),
+              "the connection must stay usable after the oversized fastpath response");
+          assertArrayEquals(data, buf, "data must still be readable in full");
+        }
+      } finally {
+        lom.delete(loId);
+        con.commit();
+      }
+    }
+  }
+
+  /**
+   * Verifies that {@link Fastpath#fastpath(String, FastpathArg[], byte[], int, int)} rejects a
+   * range outside the caller-provided buffer before it sends the request.
+   *
+   * <p>The check cannot be left to the array store: the response is read into the buffer one
+   * socket read at a time, so an overrun would surface halfway through a message and park the
+   * connection there. The call after the rejected one is what proves it did not.</p>
+   */
+  @Test
+  void fastpathRejectsRangeOutsideUserBuffer() throws Exception {
+    try (PgConnection con = (PgConnection) TestUtil.openDB()) {
+      con.setAutoCommit(false);
+      LargeObjectManager lom = con.getLargeObjectAPI();
+      long loId = lom.createLO();
+      try {
+        byte[] data = new byte[100];
+        new Random(11).nextBytes(data);
+        try (LargeObject lo = lom.open(loId, LargeObjectManager.WRITE)) {
+          lo.write(data);
+        }
+        Fastpath fp = con.getFastpathAPI();
+        int fd = fp.getInteger("lo_open",
+            new FastpathArg[]{new FastpathArg((int) loId), new FastpathArg(LargeObjectManager.READ)});
+        FastpathArg[] readArgs = {new FastpathArg(fd), new FastpathArg(data.length)};
+        byte[] small = new byte[10];
+
+        assertThrows(ArrayIndexOutOfBoundsException.class,
+            () -> fp.fastpath("loread", readArgs, small, 5, data.length),
+            "off + len beyond the buffer must be rejected before the request is sent");
+        assertThrows(ArrayIndexOutOfBoundsException.class,
+            () -> fp.fastpath("loread", readArgs, small, -1, 4),
+            "a negative offset must be rejected");
+        assertArrayEquals(new byte[10], small, "a rejected call must not write to the buffer");
+
+        // No request went out, so the descriptor is still at the start of the object
+        assertEquals(data.length, fp.fastpath("loread", readArgs, new byte[data.length], 0,
+            data.length), "the connection and the descriptor must be unaffected");
+      } finally {
+        lom.delete(loId);
+        con.commit();
+      }
+    }
+  }
+
+  /**
+   * Verifies that {@link LargeObject#read(byte[], int, int)} still serves a read whose requested
+   * length exceeds the room left in the destination array, as long as the object has few enough
+   * bytes left to fit.
+   *
+   * <p>Before the buffer was passed down, the method fetched the chunk and then copied
+   * {@code min(len, fetched)} bytes, so asking for more than the array holds worked whenever the
+   * object was short enough. Callers rely on that to say "read whatever is left".</p>
+   */
+  @Test
+  void readAcceptsLengthBeyondTheRoomLeftWhenTheObjectIsShort() throws Exception {
+    try (PgConnection con = (PgConnection) TestUtil.openDB()) {
+      con.setAutoCommit(false);
+      LargeObjectManager lom = con.getLargeObjectAPI();
+      long loId = lom.createLO();
+      try {
+        byte[] data = new byte[64];
+        new Random(13).nextBytes(data);
+        try (LargeObject lo = lom.open(loId, LargeObjectManager.WRITE)) {
+          lo.write(data);
+        }
+
+        // off + len is past the end of the array in every case below; what differs is how many
+        // bytes the object still has, which is what decides whether the data fits
+        int[][] cases = {
+            // {seek to, array length, offset, requested length, expected bytes read}
+            {61, 10, 5, 10, 3},   // 3 bytes left, 5 of room: fits
+            {59, 10, 5, 10, 5},   // 5 bytes left, 5 of room: fits exactly
+            {58, 10, 5, 10, 5},   // 6 bytes left, 5 of room: one too many, so it must not fit
+            {0, 64, 0, 128, 64},  // the whole object, asked for twice its size
+            {64, 10, 5, 10, 0},   // at the end of the object
+        };
+        for (int[] c : cases) {
+          try (LargeObject lo = lom.open(loId, LargeObjectManager.READ)) {
+            lo.seek(c[0]);
+            byte[] buf = new byte[c[1]];
+            String label = "seek=" + c[0] + " buf=" + c[1] + " off=" + c[2] + " len=" + c[3];
+            int room = c[1] - c[2];
+            int available = data.length - c[0];
+            if (available > room) {
+              assertThrows(ArrayIndexOutOfBoundsException.class, () -> lo.read(buf, c[2], c[3]),
+                  label + ": more bytes left than room, so the call must fail");
+              continue;
+            }
+            assertEquals(c[4], lo.read(buf, c[2], c[3]), label);
+            assertArrayEquals(Arrays.copyOfRange(data, c[0], c[0] + c[4]),
+                Arrays.copyOfRange(buf, c[2], c[2] + c[4]), label + ": bytes read");
+          }
+        }
+
+        // The data does not fit: the object has 64 bytes left and the array has room for 5
+        try (LargeObject lo = lom.open(loId, LargeObjectManager.READ)) {
+          byte[] buf = new byte[10];
+          assertThrows(ArrayIndexOutOfBoundsException.class, () -> lo.read(buf, 5, 64),
+              "a result larger than the room left must be reported, not stored");
+        }
+
+        // The reply is bounded by what the caller asked for, not by the room in the array:
+        // a read of 4 bytes into a 64-byte array must leave byte 4 onwards alone
+        try (LargeObject lo = lom.open(loId, LargeObjectManager.READ)) {
+          byte[] buf = new byte[64];
+          Arrays.fill(buf, (byte) 0x7F);
+          assertEquals(4, lo.read(buf, 0, 4), "a short request reads only what was asked for");
+          byte[] expected = new byte[64];
+          Arrays.fill(expected, (byte) 0x7F);
+          System.arraycopy(data, 0, expected, 0, 4);
+          assertArrayEquals(expected, buf, "only the requested bytes may be written");
+        }
+
+        // Arguments that describe no range at all are still rejected before the request is sent
+        try (LargeObject lo = lom.open(loId, LargeObjectManager.READ)) {
+          byte[] buf = new byte[10];
+          assertThrows(ArrayIndexOutOfBoundsException.class, () -> lo.read(buf, -1, 4),
+              "a negative offset must be rejected");
+          assertThrows(ArrayIndexOutOfBoundsException.class, () -> lo.read(buf, 0, -1),
+              "a negative length must be rejected");
+          assertThrows(ArrayIndexOutOfBoundsException.class, () -> lo.read(buf, 11, 4),
+              "an offset past the end of the array must be rejected");
+          assertEquals(0, lo.tell(), "a rejected read must not consume from the object");
+        }
+      } finally {
+        lom.delete(loId);
+        con.commit();
+      }
     }
   }
 

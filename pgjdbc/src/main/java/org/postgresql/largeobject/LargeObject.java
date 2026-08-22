@@ -6,6 +6,7 @@
 package org.postgresql.largeobject;
 
 import org.postgresql.core.BaseConnection;
+import org.postgresql.core.QueryExecutor;
 import org.postgresql.fastpath.Fastpath;
 import org.postgresql.fastpath.FastpathArg;
 import org.postgresql.util.ByteStreamWriter;
@@ -231,21 +232,56 @@ public class LargeObject
   /**
    * Reads some data from the object into an existing array.
    *
+   * <p>{@code len} may exceed the room left in {@code buf}, which callers use to mean "read
+   * whatever is left". At most the smaller of {@code len} and the room after {@code off} is
+   * written, and nothing outside that, so neither a long request nor a long object reaches the
+   * rest of the array. A result too large for the room left stores nothing and throws, and the
+   * object is left positioned after it.</p>
+   *
+   * <p>The server allocates {@code len} bytes to answer the call, so pass a length in the range
+   * the object can actually hold. {@code Integer.MAX_VALUE} is rejected by the server as an
+   * invalid allocation request, which fails the surrounding transaction.</p>
+   *
    * @param buf destination array
    * @param off offset within array
    * @param len number of bytes to read
    * @return the number of bytes actually read
-   * @throws SQLException if a database-access error occurs.
+   * @throws SQLException if a database-access error occurs
+   * @throws ArrayIndexOutOfBoundsException if {@code off} or {@code len} is negative, if
+   *         {@code off} exceeds {@code buf.length}, or if the object returned more bytes than
+   *         {@code buf} has room for at {@code off}
    */
   public int read(byte[] buf, int off, int len) throws SQLException {
     checkClosed();
-    byte[] b = read(len);
-    if (b.length == 0) {
-      return 0;
+    if (off < 0 || len < 0 || off > buf.length) {
+      throw new ArrayIndexOutOfBoundsException(
+          GT.tr("Offset {0} and length {1} are out of bounds for array of length {2}",
+              off, len, buf.length));
     }
-    len = Math.min(len, b.length);
-    System.arraycopy(b, 0, buf, off, len);
-    return len;
+    FastpathArg[] args = new FastpathArg[2];
+    args[0] = new FastpathArg(fd);
+    args[1] = new FastpathArg(len);
+    // The response is received directly into the caller's buffer, avoiding the extra
+    // allocation and copy a read(len) call would incur.
+    // See https://github.com/pgjdbc/pgjdbc/issues/3043
+    // What the caller asks for and what the array holds are two different numbers, and the reply
+    // is bounded by the smaller: read(len) followed by a copy of min(len, fetched) bytes accepted
+    // a length past the end of the array, and it never wrote past len either
+    int capacity = Math.min(len, buf.length - off);
+    int received;
+    try {
+      received = fp.fastpath("loread", args, buf, off, capacity);
+    } catch (QueryExecutor.FastpathResultTooLongException e) {
+      // The object had more left than there was room for. The reply is consumed by the time this
+      // arrives, so the connection is fine and only the caller's range is at fault - which is the
+      // exception the copy this method used to do raised for the same range
+      ArrayIndexOutOfBoundsException outOfBounds = new ArrayIndexOutOfBoundsException(
+          GT.tr("The large object returned more bytes than the {0} bytes available at offset {1} "
+              + "of an array of length {2}", capacity, off, buf.length));
+      outOfBounds.initCause(e);
+      throw outOfBounds;
+    }
+    return Math.max(received, 0);
   }
 
   /**

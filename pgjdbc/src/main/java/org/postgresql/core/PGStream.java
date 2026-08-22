@@ -669,10 +669,28 @@ public class PGStream implements Closeable, Flushable {
     }
   }
 
+  /**
+   * Discards a given number of bytes from the backend.
+   *
+   * @param size number of bytes to discard
+   * @throws EOFException if the connection ends before that many bytes arrive
+   * @throws IOException if a data I/O error occurs
+   */
   public void skip(int size) throws IOException {
     long s = 0;
     while (s < size) {
-      s += pgInput.skip(size - s);
+      long skipped = pgInput.skip(size - s);
+      if (skipped > 0) {
+        s += skipped;
+        continue;
+      }
+      // A stream is allowed to skip nothing and still have more to give, and a stream that has
+      // ended skips nothing forever, so neither spinning nor failing is right on its own. Ask for
+      // one byte: that blocks until there is one, or reports the end as -1
+      if (pgInput.read() < 0) {
+        throw new EOFException();
+      }
+      s++;
     }
   }
 
